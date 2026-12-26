@@ -12,7 +12,7 @@ I write the code at every stop on this line.
 
 ### What I work with
 
-| | |
+| Area | What I use |
 |:--|:--|
 | **Microcontrollers** | C, STM32, STM8, ESP32, ESP8266, FreeRTOS |
 | **Device communication** | UART, I2C, SPI, CAN, Modbus |
