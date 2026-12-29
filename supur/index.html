@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Süpür AR</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#1b2fa8">
+<style>
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{background:#1b2fa8;color:#fff;font:17px/1.45 system-ui,Roboto,sans-serif;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+button{font-family:inherit;font-size:17px;font-weight:600;line-height:1.2;min-height:56px;padding:0 12px;border:0;border-radius:16px;color:#fff;background:#0009;flex:1}
+button.main{background:#ffd23f;color:#17206b}
+button:disabled{opacity:.4}
+button:focus-visible{outline:3px solid #fff}
+[hidden]{display:none!important}
+#start{min-height:100%;display:flex;flex-direction:column;padding:calc(28px + env(safe-area-inset-top)) 22px calc(24px + env(safe-area-inset-bottom));gap:20px;max-width:520px;margin:auto}
+#start h1{font-size:44px;line-height:1.05}
+#start svg{width:100%;border-radius:20px;display:block}
+#start ol{padding-left:22px;display:grid;gap:8px}
+#start button{flex:none;margin-top:auto}
+#msg{background:#0005;border-radius:12px;padding:12px 14px}
+#ui{position:fixed;inset:0;display:flex;flex-direction:column;justify-content:space-between;gap:12px;padding:calc(18px + env(safe-area-inset-top)) 16px calc(22px + env(safe-area-inset-bottom))}
+#hint{background:#0009;border-radius:16px;padding:14px 16px;font-size:18px}
+#warn{background:#c62828;border-radius:16px;padding:12px 16px;margin-top:10px}
+#hud{display:flex;align-items:flex-end;justify-content:space-between;text-shadow:0 2px 10px #000a}
+#pct{font-size:72px;font-weight:800;line-height:1;font-variant-numeric:tabular-nums}
+#info{text-align:right;font-size:18px;font-variant-numeric:tabular-nums}
+#bar{height:10px;border-radius:9px;background:#0007;overflow:hidden;margin-top:10px}
+#bar i{display:block;height:100%;width:0;background:#ffd23f}
+#cross{position:fixed;left:50%;top:50%;width:26px;height:26px;margin:-13px;border:3px solid #fff;border-radius:50%;box-shadow:0 0 0 2px #0006,inset 0 0 0 2px #0006;pointer-events:none}
+#wbox{background:#0009;border-radius:16px;padding:12px 16px;margin-bottom:10px}
+#wbox input{width:100%;height:36px;accent-color:#ffd23f}
+.row{display:flex;gap:10px}
+</style>
+</head>
+<body>
+<main id="start">
+  <h1>Süpür AR</h1>
+  <svg viewBox="0 0 360 210" aria-hidden="true">
+    <rect width="360" height="210" fill="#c99762"/>
+    <path d="M0 42H360M0 84H360M0 126H360M0 168H360" stroke="#a87642" stroke-width="2"/>
+    <path d="M0 0H360V210H300V60H215V150H130V60H60V210H0Z" fill="#2f4be0" opacity=".78"/>
+    <path d="M172 118 252 -8" stroke="#222a55" stroke-width="11"/>
+    <rect x="133" y="108" width="80" height="24" rx="8" fill="#141a3c"/>
+  </svg>
+  <ol>
+    <li>Zemini ve odanın köşelerini işaretle.</li>
+    <li>Telefonu süpürgenin sapına tak, kamera yere ve başlığa baksın.</li>
+    <li>Süpür: geçtiğin yerin mavisi silinir.</li>
+  </ol>
+  <p id="msg" role="status">AR desteği kontrol ediliyor…</p>
+  <button id="go" class="main" disabled>Başla</button>
+</main>
+
+<div id="ui" hidden>
+  <div>
+    <div id="hint" role="status"></div>
+    <div id="hud" hidden><div id="pct"></div><div id="info"></div></div>
+    <div id="bar" hidden><i></i></div>
+    <div id="warn" hidden></div>
+  </div>
+  <div id="cross"></div>
+  <div id="bottom">
+    <div id="wbox" hidden><label for="width">Başlık genişliği: <b id="wval"></b></label>
+      <input id="width" type="range" min="15" max="45" step="1" value="25"></div>
+    <div class="row" id="btns"></div>
+  </div>
+</div>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+
+// ---------- Settings ----------
+const N = 640, CELL = 0.025, HALF = N * CELL / 2;  // 16 x 16 m grid, 2.5 cm cells
+const NOZZLE_DEPTH = 0.09;     // nozzle size along the push direction (m)
+const LIFT_LIMIT = 0.15;       // nozzle higher than this above the floor = not cleaning
+const JUMP_LIMIT = 0.6;        // bigger jump in one frame = tracking glitch, don't paint between
+const FREE_RADIUS = 3;         // area used when corners are skipped (m)
+const DONE_AT = 95;            // % that counts as finished
+
+// ---------- State ----------
+let session, gl, ref, hitSource, mode, view, lastHit, floor, anchor;
+let mask, maskDirty, total, cleaned, bounded, corners, nozzle, prev, painting;
+let width = 0.25, seconds, lastT, milestone, parts, lost;
+
+function reset() {
+  mask = new Uint8Array(N * N);
+  maskDirty = true; total = cleaned = seconds = milestone = 0;
+  bounded = painting = lost = false; corners = []; parts = [];
+  nozzle = prev = floor = anchor = lastHit = view = null; lastT = 0;
+}
+
+// ---------- Geometry. Grid space: x,z on the floor, h above it ----------
+function setFloor(m) {                       // m: column-major pose matrix lying on the floor
+  const l = Math.hypot(m[0], m[2]) || 1, x = m[0] / l, z = m[2] / l;
+  floor = { p: [m[12], m[13], m[14]], x: [x, z], z: [-z, x] };
+}
+function toGrid(p) {
+  const dx = p[0] - floor.p[0], dz = p[2] - floor.p[2];
+  return { x: dx * floor.x[0] + dz * floor.x[1], z: dx * floor.z[0] + dz * floor.z[1], h: p[1] - floor.p[1] };
+}
+function rayToFloor(nx, ny) {                // screen point (-1..1) to world point on the floor
+  const P = view.projectionMatrix, m = view.transform.matrix;
+  const d = [(nx + P[8]) / P[0], (ny + P[9]) / P[5], -1];
+  const w = i => m[i] * d[0] + m[4 + i] * d[1] + m[8 + i] * d[2];
+  const dy = w(1), t = (floor.p[1] - m[13]) / dy;
+  return dy < -0.05 && t > 0 && t < 12 ? [m[12] + w(0) * t, floor.p[1], m[14] + w(2) * t] : null;
+}
+function inside(poly, x, z) {
+  let c = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const a = poly[i], b = poly[j];
+    if ((a.z > z) !== (b.z > z) && x < (b.x - a.x) * (z - a.z) / (b.z - a.z) + a.x) c = !c;
+  }
+  return c;
+}
+function fill(test, value) {                 // set every cell whose centre passes the test
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++)
+    if (test((i + .5) * CELL - HALF, (j + .5) * CELL - HALF)) mask[j * N + i] = value;
+  maskDirty = true;
+}
+
+// Nozzle centre and push direction on the floor for the current phone pose
+function nozzlePose() {
+  const m = view.transform.matrix, n = nozzle;
+  const w = [0, 1, 2].map(i => m[i] * n[0] + m[4 + i] * n[1] + m[8 + i] * n[2] + m[12 + i]);
+  const a = toGrid(w), b = toGrid([m[12], m[13], m[14]]);
+  let dx = a.x - b.x, dz = a.z - b.z, l = Math.hypot(dx, dz);
+  if (l < 0.05) { dx = prev ? prev.dx : 0; dz = prev ? prev.dz : 1; l = 1; }
+  return { x: a.x, z: a.z, h: a.h, dx: dx / l, dz: dz / l };
+}
+function stamp(x, z, dx, dz) {               // clean the rectangle under the nozzle
+  const r = Math.hypot(width, NOZZLE_DEPTH) / 2, g = v => Math.floor((v + HALF) / CELL);
+  for (let j = Math.max(0, g(z - r)); j <= Math.min(N - 1, g(z + r)); j++)
+    for (let i = Math.max(0, g(x - r)); i <= Math.min(N - 1, g(x + r)); i++) {
+      const k = j * N + i;
+      if (!mask[k]) continue;
+      const px = (i + .5) * CELL - HALF - x, pz = (j + .5) * CELL - HALF - z;
+      if (Math.abs(px * dx + pz * dz) > NOZZLE_DEPTH / 2 || Math.abs(px * dz - pz * dx) > width / 2) continue;
+      mask[k] = 0; cleaned++; maskDirty = true;
+      if (parts.length < 120 && Math.random() < .12)
+        parts.push({ x: x + px, z: z + pz, h: .01, vx: (Math.random() - .5) * .3, vz: (Math.random() - .5) * .3, vh: .3 + Math.random() * .4, t: .6 });
+    }
+}
+function sweep(n) {
+  if (n.h > LIFT_LIMIT) { prev = null; return; }
+  const from = prev && Math.hypot(n.x - prev.x, n.z - prev.z) < JUMP_LIMIT ? prev : n;
+  const steps = Math.max(1, Math.ceil(Math.hypot(n.x - from.x, n.z - from.z) / (CELL * .8)));
+  for (let s = 1; s <= steps; s++) {
+    const t = s / steps, dx = from.dx + (n.dx - from.dx) * t, dz = from.dz + (n.dz - from.dz) * t, l = Math.hypot(dx, dz) || 1;
+    stamp(from.x + (n.x - from.x) * t, from.z + (n.z - from.z) * t, dx / l, dz / l);
+  }
+  prev = n;
+}
+
+// ---------- UI ----------
+function buttons(list) {
+  $('btns').replaceChildren(...list.map(([label, fn, main, off]) => {
+    const b = document.createElement('button');
+    b.textContent = label; b.onclick = e => { e.stopPropagation(); fn(); };
+    b.className = main ? 'main' : ''; b.disabled = !!off;
+    return b;
+  }));
+}
+function setMode(m) {
+  mode = m;
+  $('cross').hidden = !['floor', 'room', 'things'].includes(m);
+  $('hud').hidden = $('bar').hidden = m !== 'clean' && m !== 'done';
+  $('hint').hidden = m === 'clean' && painting;
+  $('wbox').hidden = m !== 'nozzle';
+  const quit = ['Çık', () => session.end()];
+  if (m === 'floor') {
+    $('hint').textContent = 'Telefonu yavaşça gezdir. Halka zemine oturunca "Zemin burası"na bas.';
+    buttons([['Zemin burası', pickFloor, true, !lastHit]]);
+  } else if (m === 'room') {
+    $('hint').textContent = corners.length < 3
+      ? `Ortadaki halkayı odanın köşesine getirip köşe ekle, sırayla dolaş. (${corners.length} köşe)`
+      : `${corners.length} köşe var. Kalan varsa ekle, bittiyse "Tamam"a bas.`;
+    buttons([
+      corners.length ? ['Geri al', () => { corners.pop(); setMode('room'); }] : ['Köşesiz geç', skipRoom],
+      ['Köşe ekle', () => addCorner('room'), corners.length < 3],
+      ...(corners.length >= 3 ? [['Tamam', finishRoom, true]] : [])]);
+  } else if (m === 'things') {
+    $('hint').textContent = corners.length
+      ? `Eşyanın köşelerini sırayla işaretle. (${corners.length} köşe)`
+      : 'Altını süpürmeyeceğin dolap gibi eşya varsa köşelerini işaretle. Yoksa devam et.';
+    buttons([
+      ['Köşe ekle', () => addCorner('things')],
+      corners.length ? ['Eşyayı çıkar', removeThing, true, corners.length < 3] : ['Devam', () => setMode('nozzle'), true]]);
+  } else if (m === 'nozzle') {
+    $('hint').textContent = nozzle
+      ? 'Sarı çizgi başlığın üstünde mi? Değilse tekrar dokun. Genişliği aşağıdan ayarla.'
+      : 'Telefonu süpürgenin sapına tak, başlığı yere koy. Sonra ekranda başlığın ortasına dokun.';
+    buttons([['Süpürmeye başla', () => { painting = true; prev = null; setMode('clean'); }, true, !nozzle]]);
+  } else if (m === 'clean') {
+    $('hint').textContent = 'Durakladı. Süpürgeyi taşıyabilirsin.';
+    buttons([
+      [painting ? 'Duraklat' : 'Devam et', () => { painting = !painting; prev = null; setMode('clean'); }, !painting],
+      ['Başlığı ayarla', () => { painting = false; setMode('nozzle'); }],
+      ['Bitir', () => { painting = false; setMode('done'); }]]);
+  } else if (m === 'done') {
+    const pct = percent();
+    $('hint').textContent = !bounded ? 'Bitti! Eline sağlık.' : pct >= DONE_AT ? 'Tertemiz! Eline sağlık.' : `%${pct} bitti. Mavi kalan yerler süpürülmedi.`;
+    buttons([['Devam et', () => { painting = true; prev = null; setMode('clean'); }], quit]);
+  }
+  hud();
+}
+const percent = () => total ? Math.min(100, Math.floor(cleaned / total * 100)) : 0;
+function hud() {
+  const m2 = (cleaned * CELL * CELL).toFixed(1).replace('.', ',');
+  const s = Math.floor(seconds), time = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  $('pct').textContent = bounded ? '%' + percent() : m2 + ' m²';
+  $('info').textContent = bounded ? `${m2} m² · ${time}` : time;
+  $('bar').hidden ||= !bounded;
+  $('bar').firstElementChild.style.width = percent() + '%';
+}
+
+// ---------- Steps ----------
+function pickFloor() {
+  if (!lastHit) return;
+  setFloor(lastHit.matrix);
+  const f = floor;
+  if (lastHit.hit.createAnchor) lastHit.hit.createAnchor().then(a => { if (floor && f.p) anchor = a; }).catch(() => {});
+  setMode('room');
+}
+function addCorner(m) {
+  const p = view && rayToFloor(0, 0);
+  if (p) { corners.push(toGrid(p)); navigator.vibrate?.(20); }
+  setMode(m);
+}
+function closeRoom() { total = mask.reduce((a, v) => a + (v ? 1 : 0), 0); corners = []; }
+function finishRoom() {
+  const poly = corners;
+  fill((x, z) => inside(poly, x, z), 255); bounded = true; closeRoom(); setMode('things');
+}
+function removeThing() {
+  const poly = corners;
+  fill((x, z) => inside(poly, x, z), 0); closeRoom(); setMode('things');
+}
+function skipRoom() {
+  const m = view.transform.matrix, c = toGrid([m[12], m[13], m[14]]);
+  fill((x, z) => Math.hypot(x - c.x, z - c.z) < FREE_RADIUS, 255); closeRoom(); setMode('nozzle');
+}
+$('ui').addEventListener('click', e => {
+  if (mode !== 'nozzle' || !view || lost || $('bottom').contains(e.target)) return;
+  const p = rayToFloor(e.clientX / innerWidth * 2 - 1, 1 - e.clientY / innerHeight * 2);
+  if (!p) return;
+  const i = view.transform.inverse.matrix;   // remember the nozzle relative to the phone
+  nozzle = [0, 1, 2].map(k => i[k] * p[0] + i[4 + k] * p[1] + i[8 + k] * p[2] + i[12 + k]);
+  setMode('nozzle');
+});
+$('width').oninput = e => { width = e.target.value / 100; $('wval').textContent = e.target.value + ' cm'; };
+$('wval').textContent = '25 cm';
+
+// ---------- WebGL ----------
+let floorProg, flatProg, tex, buf;
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [t, s] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const o = gl.createShader(t);
+    gl.shaderSource(o, '#version 300 es\nprecision highp float;' + s); gl.compileShader(o);
+    if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(o));
+    gl.attachShader(p, o);
+  }
+  gl.linkProgram(p);
+  return p;
+}
+function initGL() {
+  floorProg = program(`
+    uniform mat4 P, V, F; out vec2 uv;
+    void main(){ vec2 c = vec2(gl_VertexID & 1, gl_VertexID >> 1); uv = c;
+      gl_Position = P * V * F * vec4((c.x - .5) * ${(2 * HALF).toFixed(1)}, 0., (c.y - .5) * ${(2 * HALF).toFixed(1)}, 1.); }`, `
+    uniform sampler2D T; in vec2 uv; out vec4 o;
+    float h(vec2 p){ return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+    void main(){ float m = texture(T, uv).r; if (m < .02) discard;
+      float a = smoothstep(.3, .7, m) * .58, edge = m * (1. - m) * 4.;
+      vec2 q = uv * 400.; float dust = step(.93, h(floor(q))) * smoothstep(.35, .15, length(fract(q) - .5)) * a;
+      vec3 c = mix(vec3(.13, .24, .92), vec3(.75, .85, 1.), max(edge * .7, dust));
+      a = max(a, edge * .6); o = vec4(c * a, a); }`);
+  flatProg = program(`
+    uniform mat4 P, V, F; layout(location=0) in vec3 p; layout(location=1) in vec4 c; out vec4 k;
+    void main(){ k = c; gl_Position = P * V * F * vec4(p, 1.); gl_PointSize = 22. / max(gl_Position.w, .3); }`, `
+    uniform float R; in vec4 k; out vec4 o; void main(){ float a = k.a;
+      if (R > 0.) a *= smoothstep(.5, .1, length(gl_PointCoord - .5)); o = vec4(k.rgb * a, a); }`);
+  tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, N, N, 0, gl.RED, gl.UNSIGNED_BYTE, null);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]])
+    gl.texParameteri(gl.TEXTURE_2D, k, v);
+  buf = gl.createBuffer();
+}
+const YELLOW = [1, .82, .25, 1], WHITE = [1, 1, 1, .95];
+function ribbon(out, a, b, w, col) {         // flat line on the floor
+  const dx = b.x - a.x, dz = b.z - a.z, l = Math.hypot(dx, dz) || 1, ox = -dz / l * w / 2, oz = dx / l * w / 2, y = .004;
+  const v = (p, s) => out.push(p.x + ox * s, y, p.z + oz * s, ...col);
+  v(a, 1); v(a, -1); v(b, 1); v(b, 1); v(a, -1); v(b, -1);
+}
+function ring(out, c, r, w, col) {
+  let a; for (let i = 0; i <= 32; i++) {
+    const t = i / 16 * Math.PI, b = { x: c.x + Math.cos(t) * r, z: c.z + Math.sin(t) * r };
+    if (a) ribbon(out, a, b, w, col); a = b;
+  }
+}
+function draw(layer, F) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+  gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  if (!view || !F) return;
+  const vp = layer.getViewport(view);
+  gl.viewport(vp.x, vp.y, vp.width, vp.height);
+  gl.disable(gl.DEPTH_TEST); gl.disable(gl.CULL_FACE); gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  const use = p => {
+    gl.useProgram(p);
+    gl.uniformMatrix4fv(gl.getUniformLocation(p, 'P'), false, view.projectionMatrix);
+    gl.uniformMatrix4fv(gl.getUniformLocation(p, 'V'), false, view.transform.inverse.matrix);
+    gl.uniformMatrix4fv(gl.getUniformLocation(p, 'F'), false, F);
+  };
+  if (floor) {
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (maskDirty) {
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, N, N, gl.RED, gl.UNSIGNED_BYTE, mask); maskDirty = false;
+    }
+    gl.disableVertexAttribArray(0); gl.disableVertexAttribArray(1);
+    use(floorProg); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+  const tri = [], pts = [];
+  if (mode === 'floor') ring(tri, { x: 0, z: 0 }, .12, .02, YELLOW);
+  if (mode === 'room' || mode === 'things') {
+    const p = rayToFloor(0, 0), aim = p && toGrid(p), all = aim ? [...corners, aim] : corners;
+    for (let i = 1; i < all.length; i++) ribbon(tri, all[i - 1], all[i], .025, YELLOW);
+    if (all.length > 2) ribbon(tri, all[all.length - 1], all[0], .012, WHITE);
+    corners.forEach(c => ring(tri, c, .05, .025, YELLOW));
+    if (aim) ring(tri, aim, .08, .015, WHITE);
+  }
+  if (nozzle && (mode === 'nozzle' || mode === 'clean')) {
+    const n = nozzlePose(), w = width / 2, on = mode === 'nozzle' || painting && n.h <= LIFT_LIMIT;
+    ribbon(tri, { x: n.x - n.dz * w, z: n.z + n.dx * w }, { x: n.x + n.dz * w, z: n.z - n.dx * w }, .025, on ? YELLOW : [1, 1, 1, .4]);
+  }
+  for (const q of parts) pts.push(q.x, q.h, q.z, 1, .95, .7, Math.min(1, q.t * 2));
+  use(flatProg);
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.enableVertexAttribArray(0); gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0); gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 28, 12);
+  for (const [data, kind] of [[tri, gl.TRIANGLES], [pts, gl.POINTS]]) if (data.length) {
+    gl.uniform1f(gl.getUniformLocation(flatProg, 'R'), kind === gl.POINTS ? 1 : 0);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.DYNAMIC_DRAW); gl.drawArrays(kind, 0, data.length / 7);
+  }
+}
+function floorMatrix() {
+  const f = floor;
+  return new Float32Array([f.x[0], 0, f.x[1], 0, 0, 1, 0, 0, f.z[0], 0, f.z[1], 0, ...f.p, 1]);
+}
+
+// ---------- Frame loop ----------
+function frame(t, fr) {
+  if (!session) return;
+  session.requestAnimationFrame(frame);
+  const dt = lastT ? Math.min(.1, (t - lastT) / 1000) : 0; lastT = t;
+  const pose = fr.getViewerPose(ref), bad = !pose || pose.emulatedPosition;
+  if (bad !== lost) {
+    lost = bad; prev = null; $('warn').hidden = !bad;
+    $('warn').textContent = 'Konum kayboldu. Yavaşla, kamera odayı görsün; ışık azsa lambayı aç.';
+  }
+  view = pose ? pose.views[0] : null;
+  if (anchor && !bad) { const a = fr.getPose(anchor.anchorSpace, ref); if (a) setFloor(a.transform.matrix); }
+  let F = floor && floorMatrix();
+  if (mode === 'floor' && !bad && hitSource) {
+    const had = !!lastHit; lastHit = null;
+    for (const hit of fr.getHitTestResults(hitSource)) {
+      const p = hit.getPose(ref);
+      if (p && p.transform.matrix[5] > .9 && p.transform.matrix[13] < view.transform.matrix[13] - .3) { lastHit = { hit, matrix: p.transform.matrix }; break; }
+    }
+    if (had !== !!lastHit) setMode('floor');
+    if (lastHit) F = lastHit.matrix;
+  }
+  if (mode === 'clean' && painting && !bad) {
+    seconds += dt; sweep(nozzlePose()); hud();
+    const step = Math.floor(percent() / 10);
+    if (bounded && step > milestone) { milestone = step; navigator.vibrate?.(step === 10 ? [80, 60, 80, 60, 200] : 40); }
+  }
+  for (const q of parts) { q.t -= dt; q.x += q.vx * dt; q.z += q.vz * dt; q.h += q.vh * dt; q.vh -= 1.5 * dt; }
+  parts = parts.filter(q => q.t > 0);
+  draw(session.renderState.baseLayer, F);
+}
+
+// ---------- Session ----------
+async function start() {
+  $('go').disabled = true;
+  let s;
+  try {
+    s = await navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures: ['hit-test', 'dom-overlay'], optionalFeatures: ['anchors'], domOverlay: { root: $('ui') } });
+    reset();
+    if (!gl) { gl = document.createElement('canvas').getContext('webgl2', { xrCompatible: true, alpha: true }); initGL(); }
+    await gl.makeXRCompatible();
+    await s.updateRenderState({ baseLayer: new XRWebGLLayer(s, gl) });
+    ref = await s.requestReferenceSpace('local');
+    hitSource = await s.requestHitTestSource({ space: await s.requestReferenceSpace('viewer') });
+    session = s;
+    s.addEventListener('end', () => {
+      session = hitSource = null; $('ui').hidden = true; $('start').hidden = false; $('go').disabled = false;
+      if (cleaned) $('msg').textContent = `Son temizlik: ${(cleaned * CELL * CELL).toFixed(1).replace('.', ',')} m²${bounded ? `, odanın %${percent()} kadarı` : ''}.`;
+    });
+    $('start').hidden = true; $('ui').hidden = false; $('warn').hidden = true;
+    setMode('floor'); s.requestAnimationFrame(frame);
+  } catch (e) {
+    s?.end().catch(() => {});
+    const why = e.name === 'NotSupportedError' ? 'Play Store\'dan "AR için Google Play Hizmetleri"ni kur ya da güncelle, sonra tekrar dene.'
+      : e.name === 'NotAllowedError' ? 'Chrome\'da bu sayfaya kamera ve AR izni ver, sonra tekrar dene.' : 'Sayfayı yenileyip tekrar dene.';
+    $('msg').textContent = `AR açılamadı. ${why} (${e.name}: ${e.message})`;
+    $('go').disabled = false;
+  }
+}
+$('go').onclick = start;
+
+(async () => {
+  let ok = false, why = 'Bu tarayıcıda AR yok. Sayfayı Android telefonda Chrome ile aç.';
+  if (!isSecureContext || !/^http/.test(location.protocol)) why = 'AR için sayfa https adresinden açılmalı.';
+  else if (navigator.xr) {
+    ok = await navigator.xr.isSessionSupported('immersive-ar').catch(() => false);
+    why = 'Bu cihazda AR açılmadı. Play Store\'dan "AR için Google Play Hizmetleri"ni kurup sayfayı yenile.';
+  }
+  $('msg').textContent = ok ? 'Telefonun hazır. Kamera izni isteyince izin ver.' : why;
+  $('go').disabled = !ok;
+})();
+}
+</script>
+</body>
+</html>
